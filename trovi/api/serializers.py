@@ -31,6 +31,7 @@ from trovi.common.serializers import (
 )
 from trovi.common.tokens import JWT
 from trovi.fields import URNField
+from trovi.importing.forks import fork_sources
 from trovi.metrics import (
     ARTIFACT_METRICS,
     VERSION_METRICS,
@@ -55,6 +56,7 @@ from trovi.models import (
     ArtifactVersionSetup,
 )
 from util.types import JSON
+from util.urn import ContentsUnavailable
 
 LOG = logging.getLogger(__name__)
 
@@ -1053,6 +1055,23 @@ class ArtifactSerializer(serializers.ModelSerializer):
         linked_artifacts = validated_data.pop("linked_artifacts", [])
         version = validated_data.pop("version", {})
         reproducibility = validated_data.pop("reproducibility", {})
+
+        # An artifact from a fork on GitHub credits the artifact that was forked,
+        # unless it's sent with the artifacts it's based on
+        if version and all(link["relation"] != "based_on" for link in linked_artifacts):
+            token = JWT.from_request(self.context["request"])
+            linked = {link["linked_artifact"] for link in linked_artifacts}
+            try:
+                sources = fork_sources(version["contents"]["urn"])
+            except ContentsUnavailable as e:
+                LOG.warning(f"Not crediting the artifact this one was forked from: {e}")
+                sources = []
+            for source in sources:
+                if source.uuid not in linked and can_view_linked(source, token):
+                    linked_artifacts.append(
+                        {"relation": "based_on", "linked_artifact": source.uuid}
+                    )
+                    break
 
         with transaction.atomic():
             artifact = super(ArtifactSerializer, self).create(validated_data)

@@ -89,7 +89,7 @@ from util.test import (
     publication_don_quixote,
 )
 from util.types import DummyRequest
-from util.urn import git_contents_urn
+from util.urn import ContentsUnavailable, git_contents_urn
 
 
 class APITest(SimpleTestCase):
@@ -1770,6 +1770,62 @@ class TestArtifactLinks(TestCase, APITest):
                     for link in body["linked_from"]
                 ],
             )
+
+    def public_artifact(self, title: str) -> Artifact:
+        artifact = self.private_artifact(title)
+        artifact.visibility = Artifact.Visibility.PUBLIC
+        artifact.save()
+        return artifact
+
+    def create_from_fork(self, **data) -> Response:
+        remote = f"https://github.com/fork/{uuid.uuid4()}.git"
+        return self.client.post(
+            self.create_artifact_path(),
+            content_type="application/json",
+            data={
+                "title": "Fork",
+                "short_description": "Fork",
+                "version": {
+                    "contents": {"urn": f"urn:trovi:contents:git:{remote}@main"}
+                },
+                **data,
+            },
+        )
+
+    def test_create_credits_fork_source(self):
+        # The first one the user can see
+        source = self.public_artifact("Source")
+        with mock.patch(
+            "trovi.api.serializers.fork_sources", return_value=[self.hidden, source]
+        ):
+            response = self.create_from_fork()
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.json())
+        self.assertEqual(
+            [
+                (link["linked_artifact"], link["relation"])
+                for link in response.json()["linked_artifacts"]
+            ],
+            [(str(source.uuid), "based_on")],
+        )
+
+    def test_create_with_credits_skips_fork_sources(self):
+        credit = {
+            "relation": "based_on",
+            "linked_artifact": str(artifact_don_quixote.uuid),
+        }
+        with mock.patch("trovi.api.serializers.fork_sources") as fork_sources:
+            response = self.create_from_fork(linked_artifacts=[credit])
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.json())
+        fork_sources.assert_not_called()
+
+    def test_create_when_github_unreachable(self):
+        with mock.patch(
+            "trovi.api.serializers.fork_sources",
+            side_effect=ContentsUnavailable("GitHub is down"),
+        ):
+            response = self.create_from_fork()
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.json())
+        self.assertListEqual(response.json()["linked_artifacts"], [])
 
 
 class TestCreateArtifactVersion(TestCase, APITest):
