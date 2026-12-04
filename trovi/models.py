@@ -643,7 +643,7 @@ class ArtifactLink(models.Model):
         Artifact, models.CASCADE, related_name="linked_from", null=False
     )
     relation = models.CharField(
-        choices=[("collection", "collection")],
+        choices=[("collection", "collection"), ("based_on", "based_on")],
         max_length=256,
     )
 
