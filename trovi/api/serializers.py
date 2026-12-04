@@ -1050,6 +1050,7 @@ class ArtifactSerializer(serializers.ModelSerializer):
         videos = validated_data.pop("videos", [])
         publications = validated_data.pop("publications", [])
         linked_projects = validated_data.pop("linked_projects", [])
+        linked_artifacts = validated_data.pop("linked_artifacts", [])
         version = validated_data.pop("version", {})
         reproducibility = validated_data.pop("reproducibility", {})
 
@@ -1087,6 +1088,9 @@ class ArtifactSerializer(serializers.ModelSerializer):
                 )
                 project_serializer.is_valid(raise_exception=True)
                 artifact.linked_projects.add(*project_serializer.save())
+            for link in linked_artifacts:
+                link["linked_artifact_id"] = link.pop("linked_artifact")
+                artifact.linked_artifacts.create(**link)
             if version:
                 version_serializer = ArtifactVersionSerializer(
                     data=version, context=self.context

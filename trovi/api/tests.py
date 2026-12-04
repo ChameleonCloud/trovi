@@ -1719,6 +1719,27 @@ class TestArtifactLinks(TestCase, APITest):
             [self.hidden.uuid],
         )
 
+    def test_create_with_links(self):
+        response = self.client.post(
+            self.create_artifact_path(),
+            content_type="application/json",
+            data={
+                "title": "Linked on creation",
+                "short_description": "Linked on creation",
+                "linked_artifacts": [
+                    {
+                        "relation": "collection",
+                        "linked_artifact": str(artifact_don_quixote.uuid),
+                    }
+                ],
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.json())
+        self.assertEqual(
+            [link["linked_artifact"] for link in response.json()["linked_artifacts"]],
+            [str(artifact_don_quixote.uuid)],
+        )
+
 
 class TestCreateArtifactVersion(TestCase, APITest):
     example_version = {
