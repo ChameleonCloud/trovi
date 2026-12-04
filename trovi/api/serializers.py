@@ -248,6 +248,13 @@ class ArtifactProjectSerializer(serializers.ModelSerializer):
         return urn
 
 
+def can_view_linked(artifact: Artifact, token: Optional[JWT]) -> bool:
+    """
+    Reports whether a user can see an artifact at the other end of a link
+    """
+    return (token and token.is_admin()) or artifact.can_be_viewed_by(token)
+
+
 class ArtifactLinkToSerializer(serializers.ModelSerializer):
     linked_title = serializers.SerializerMethodField()
     linked_artifact = serializers.PrimaryKeyRelatedField(
@@ -277,6 +284,8 @@ class ArtifactLinkToSerializer(serializers.ModelSerializer):
         source_uuid = view.kwargs.get("uuid")
         if str(value.uuid) == source_uuid:
             raise ValidationError("Cannot link an artifact to itself.")
+        if not can_view_linked(value, JWT.from_request(self.context["request"])):
+            self.fields["linked_artifact"].fail("does_not_exist", pk_value=value.pk)
         return value.uuid
 
 
@@ -1008,10 +1017,20 @@ class ArtifactSerializer(serializers.ModelSerializer):
                 instance.linked_projects.all(), many=True
             ).data,
             "linked_from": ArtifactLinkFromSerializer(
-                instance.linked_from.all(), many=True
+                [
+                    link
+                    for link in instance.linked_from.all()
+                    if can_view_linked(link.source_artifact, token)
+                ],
+                many=True,
             ).data,
             "linked_artifacts": ArtifactLinkToSerializer(
-                instance.linked_artifacts.all(), many=True
+                [
+                    link
+                    for link in instance.linked_artifacts.all()
+                    if can_view_linked(link.linked_artifact, token)
+                ],
+                many=True,
             ).data,
             "reproducibility": ArtifactReproducibilitySerializer(instance).data,
             "versions": ArtifactVersionSerializer(
@@ -1166,7 +1185,16 @@ class ArtifactSerializer(serializers.ModelSerializer):
                 instance.linked_projects.add(*project_serializer.save())
 
             if linked_artifacts is not None:
-                instance.linked_artifacts.all().delete()
+                # Links the requester can't see aren't in what they sent, so they
+                # are kept rather than replaced
+                token = JWT.from_request(self.context["request"])
+                instance.linked_artifacts.exclude(
+                    pk__in=[
+                        link.pk
+                        for link in instance.linked_artifacts.all()
+                        if not can_view_linked(link.linked_artifact, token)
+                    ]
+                ).delete()
                 link_serializer = ArtifactLinkToSerializer(
                     data=linked_artifacts, many=True, context=self.context
                 )
