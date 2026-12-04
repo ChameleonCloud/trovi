@@ -1,11 +1,13 @@
 import base64
 import json
+from io import StringIO
 from unittest import mock
 
 from django.conf import settings
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
-from github import UnknownObjectException
+from github import GithubException, UnknownObjectException
 from rest_framework import exceptions as drf_exceptions, status
 
 from trovi.api.serializers import (
@@ -14,6 +16,7 @@ from trovi.api.serializers import (
     ArtifactVideoSerializer,
 )
 from trovi.importing.export import artifact_crate
+from trovi.importing.forks import fork_sources
 from trovi.importing.views import ArtifactImportView
 from trovi.models import (
     Artifact,
@@ -25,6 +28,7 @@ from trovi.models import (
     ArtifactVideo,
 )
 from util.types import DummyRequest
+from util.urn import ContentsUnavailable
 
 REPO = "https://github.com/chameleoncloud/trovi"
 
@@ -492,3 +496,107 @@ class TestExport(TestCase):
             self.export().status_code,
             (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND),
         )
+
+
+def stub_forks(forks: dict[str, tuple[str, str]]) -> mock.MagicMock:
+    """
+    Returns a stand-in for the GitHub client, where each repository in forks was
+    forked from the first repository it maps to, in a fork network rooted at the
+    second, and any other repository isn't a fork.
+    """
+
+    def get_repo(name):
+        repo = mock.Mock(fork=name in forks)
+        if repo.fork:
+            repo.parent.full_name, repo.source.full_name = forks[name]
+        return repo
+
+    client = mock.MagicMock()
+    client.__enter__.return_value.get_repo.side_effect = get_repo
+    return client
+
+
+class TestForkSources(TestCase):
+    FORK = "urn:trovi:contents:git:https://github.com/fork/repo.git@main"
+
+    def setUp(self):
+        self.upstream = self.artifact("https://github.com/upstream/repo.git")
+        self.root = self.artifact("https://github.com/root/repo")
+
+    def artifact(self, remote: str) -> Artifact:
+        artifact = Artifact.objects.create(
+            title=remote,
+            short_description=remote,
+            owner_urn="urn:trovi:user:chameleon:owner",
+            visibility=Artifact.Visibility.PUBLIC,
+        )
+        ArtifactVersion.objects.create(
+            artifact=artifact, contents_urn=f"urn:trovi:contents:git:{remote}@main"
+        )
+        return artifact
+
+    def sources(self, parent: str, root: str = "root/repo") -> list[Artifact]:
+        github = stub_forks({"fork/repo": (parent, root)})
+        with mock.patch("trovi.importing.forks.Github", return_value=github):
+            return fork_sources(self.FORK)
+
+    def test_parent_then_root(self):
+        self.assertEqual(self.sources("upstream/repo"), [self.upstream, self.root])
+
+    def test_names_are_case_insensitive(self):
+        self.assertEqual(self.sources("Upstream/Repo"), [self.upstream, self.root])
+
+    def test_root_when_parent_is_not_an_artifact(self):
+        self.assertEqual(self.sources("someone/repo"), [self.root])
+
+    def test_fork_of_root(self):
+        self.assertEqual(self.sources("root/repo"), [self.root])
+
+    def test_not_a_fork(self):
+        with mock.patch("trovi.importing.forks.Github", return_value=stub_forks({})):
+            self.assertEqual(fork_sources(self.FORK), [])
+
+    def test_not_github(self):
+        with mock.patch("trovi.importing.forks.Github") as github:
+            self.assertEqual(fork_sources("urn:trovi:contents:zenodo:10.5281/1"), [])
+        github.assert_not_called()
+
+    def test_github_unreachable(self):
+        github = stub_forks({})
+        github.__enter__.return_value.get_repo.side_effect = GithubException(500)
+        with mock.patch("trovi.importing.forks.Github", return_value=github):
+            with self.assertRaisesMessage(ContentsUnavailable, "fork/repo"):
+                fork_sources(self.FORK)
+
+    def backfill(self, *args) -> str:
+        out = StringIO()
+        github = stub_forks(
+            {
+                "fork/repo": ("upstream/repo", "root/repo"),
+                "credited/repo": ("upstream/repo", "root/repo"),
+            }
+        )
+        with mock.patch("trovi.importing.forks.Github", return_value=github):
+            call_command("backfill_forks", *args, stdout=out)
+        return out.getvalue()
+
+    def test_backfill(self):
+        fork = self.artifact("https://github.com/fork/repo")
+        credited = self.artifact("https://github.com/credited/repo")
+        credited.linked_artifacts.create(linked_artifact=self.root, relation="based_on")
+
+        out = self.backfill("--dry-run")
+        self.assertFalse(fork.linked_artifacts.exists())
+        self.backfill()
+
+        self.assertIn(f"{fork.uuid} is based on {self.upstream.uuid}", out)
+        self.assertIn("Would link 1 forks", out)
+        self.assertEqual(fork.linked_artifacts.get().linked_artifact, self.upstream)
+        self.assertEqual(credited.linked_artifacts.get().linked_artifact, self.root)
+
+    def test_backfill_only_credits_public_artifacts(self):
+        self.upstream.visibility = Artifact.Visibility.PRIVATE
+        self.upstream.save()
+        fork = self.artifact("https://github.com/fork/repo")
+        self.backfill()
+        self.assertEqual(fork.linked_artifacts.get().linked_artifact, self.root)
