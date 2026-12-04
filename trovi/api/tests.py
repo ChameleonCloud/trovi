@@ -1740,6 +1740,37 @@ class TestArtifactLinks(TestCase, APITest):
             [str(artifact_don_quixote.uuid)],
         )
 
+    def test_based_on(self):
+        # An artifact can credit several others it builds on
+        sources = []
+        for title in ("First", "Second"):
+            source = self.private_artifact(title)
+            source.visibility = Artifact.Visibility.PUBLIC
+            source.save()
+            sources.append(source)
+        response = self.patch_artifact(
+            [
+                {
+                    "op": "replace",
+                    "path": "/linked_artifacts",
+                    "value": [
+                        {"relation": "based_on", "linked_artifact": str(s.uuid)}
+                        for s in sources
+                    ],
+                }
+            ]
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        for source in sources:
+            body = self.client.get(self.get_artifact_path(source.uuid)).json()
+            self.assertIn(
+                (str(artifact_don_quixote.uuid), "based_on"),
+                [
+                    (link["source_artifact"], link["relation"])
+                    for link in body["linked_from"]
+                ],
+            )
+
 
 class TestCreateArtifactVersion(TestCase, APITest):
     example_version = {
