@@ -77,6 +77,7 @@ from trovi.models import (
 from util.decorators import timed_lru_cache
 from util.test import (
     TEST_USERNAME,
+    TEST_USER_URN,
     artifact_don_quixote,
     version_don_quixote_1,
     version_don_quixote_2,
@@ -943,6 +944,7 @@ class TestCreateArtifact(TestCase, APITest):
             short_description="linked",
             long_description=None,
             owner_urn=model.owner_urn,
+            visibility=Artifact.Visibility.PUBLIC,
         )
 
         from types import SimpleNamespace
@@ -954,7 +956,7 @@ class TestCreateArtifact(TestCase, APITest):
             "source_artifact": str(model.uuid),
         }
         link_serializer = ArtifactLinkToSerializer(
-            data=link_data, context={"view": view}
+            data=link_data, context=self.get_test_context() | {"view": view}
         )
         link_serializer.is_valid(raise_exception=True)
         link_obj = link_serializer.save()
@@ -1621,6 +1623,101 @@ class TestArtifactVideosAndPublications(TestCase, APITest):
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
         self.assertListEqual(response.json()["publications"], value)
+
+
+class TestArtifactLinks(TestCase, APITest):
+    """
+    Covers links between artifacts, which only expose artifacts the requester
+    can see
+    """
+
+    def setUp(self):
+        artifact_don_quixote.refresh_from_db()
+        self.hidden = self.private_artifact("Hidden")
+        artifact_don_quixote.linked_artifacts.create(
+            linked_artifact=self.hidden, relation="collection"
+        )
+        self.hidden.linked_artifacts.create(
+            linked_artifact=artifact_don_quixote, relation="collection"
+        )
+
+    def private_artifact(self, title: str) -> Artifact:
+        return Artifact.objects.create(
+            title=title,
+            short_description=title,
+            owner_urn="urn:trovi:user:chameleon:sancho@rosinante.io",
+        )
+
+    def patch_artifact(self, ops: list[dict]) -> Response:
+        # Not as an admin, who can see every artifact
+        return self.client.put(
+            self.authenticate_url(
+                reverse(UpdateArtifact, args=[artifact_don_quixote.uuid]),
+                scopes=[JWT.Scopes.ARTIFACTS_READ, JWT.Scopes.ARTIFACTS_WRITE],
+            ),
+            content_type="application/json",
+            data={"patch": ops},
+        )
+
+    def get_links(self) -> tuple[list[str], list[str]]:
+        body = self.client.get(self.get_artifact_path(artifact_don_quixote.uuid)).json()
+        return (
+            [link["linked_artifact"] for link in body["linked_artifacts"]],
+            [link["source_artifact"] for link in body["linked_from"]],
+        )
+
+    def test_hides_links_to_private_artifacts(self):
+        linked, linked_from = self.get_links()
+        self.assertNotIn(str(self.hidden.uuid), linked)
+        self.assertNotIn(str(self.hidden.uuid), linked_from)
+
+    def test_shows_links_to_artifacts_with_role(self):
+        self.hidden.roles.create(
+            user=TEST_USER_URN,
+            assigned_by=self.hidden.owner_urn,
+            role=ArtifactRole.RoleType.COLLABORATOR,
+        )
+        linked, linked_from = self.get_links()
+        self.assertIn(str(self.hidden.uuid), linked)
+        self.assertIn(str(self.hidden.uuid), linked_from)
+
+    def test_cannot_link_to_hidden_artifact(self):
+        other = self.private_artifact("Other")
+        response = self.patch_artifact(
+            [
+                {
+                    "op": "add",
+                    "path": "/linked_artifacts/-",
+                    "value": {
+                        "relation": "collection",
+                        "linked_artifact": str(other.uuid),
+                    },
+                }
+            ]
+        )
+        self.assertEqual(
+            response.status_code, status.HTTP_400_BAD_REQUEST, response.json()
+        )
+        self.assertIn("does not exist", str(response.json()))
+        self.assertFalse(other.linked_from.exists())
+
+    def test_replace_keeps_hidden_links(self):
+        visible = self.private_artifact("Visible")
+        visible.visibility = Artifact.Visibility.PUBLIC
+        visible.save()
+        artifact_don_quixote.linked_artifacts.create(
+            linked_artifact=visible, relation="collection"
+        )
+        response = self.patch_artifact(
+            [{"op": "replace", "path": "/linked_artifacts", "value": []}]
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        self.assertQuerySetEqual(
+            artifact_don_quixote.linked_artifacts.values_list(
+                "linked_artifact", flat=True
+            ),
+            [self.hidden.uuid],
+        )
 
 
 class TestCreateArtifactVersion(TestCase, APITest):

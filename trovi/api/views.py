@@ -186,8 +186,8 @@ class ArtifactViewSet(
                         "metrics"
                     ).prefetch_related("links", "setupSteps"),
                 ),
-                "linked_artifacts",
-                "linked_from",
+                "linked_artifacts__linked_artifact",
+                "linked_from__source_artifact",
             )
         )
         # Updates lock the artifact, which would lock its metrics too
