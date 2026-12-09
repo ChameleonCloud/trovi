@@ -29,6 +29,8 @@ def fork_sources(contents_urn: str) -> list[Artifact]:
     try:
         with Github(
             auth=Auth.Token(token) if (token := settings.GITHUB_ACCESS_TOKEN) else None,
+            timeout=5,
+            retry=None,
         ) as g:
             repo = g.get_repo(match[1])
             if not repo.fork:
