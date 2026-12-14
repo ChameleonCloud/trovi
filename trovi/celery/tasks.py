@@ -2,6 +2,7 @@ import json
 import re
 import time
 from logging import getLogger
+from typing import Optional
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -11,14 +12,18 @@ from celery import shared_task
 from django.conf import settings
 from django.core.mail import send_mass_mail
 from django.db import transaction
+from django.utils import timezone
 
 from trovi.metrics import refresh_metrics
 from trovi.models import (
     ArtifactComment,
+    ArtifactVersion,
+    ArtifactVersionSummary,
     AutoCrawledArtifact,
     CrawlRequest,
     UserProfile,
 )
+from trovi.storage.summary import summarize
 
 LOG = getLogger(__name__)
 
@@ -683,3 +688,60 @@ def send_comment_notification(comment_id: int):
 def refresh_all_metrics():
     """Recomputes every artifact and version metric from the event log"""
     LOG.info(f"Refreshed metrics: {refresh_metrics()} row(s) changed")
+
+
+@shared_task(
+    name="SummarizeVersion",
+    soft_time_limit=settings.TROVI_SUMMARY_TIME_LIMIT_SECONDS,
+    time_limit=settings.TROVI_SUMMARY_TIME_LIMIT_SECONDS + 60,
+    # Spaces out LLM calls when many artifacts are first viewed at once
+    rate_limit="10/m",
+)
+def summarize_version(version_id: int):
+    """Lists and describes a version's contents for its artifact page"""
+    summary = (
+        ArtifactVersionSummary.objects.filter(
+            version_id=version_id, status=ArtifactVersionSummary.Status.PENDING
+        )
+        .select_related("version__artifact")
+        .first()
+    )
+    # A duplicate of a build that's done, or one for a deleted summary, does nothing
+    if summary:
+        summarize(summary.version)
+
+
+def queue_summary(
+    version: ArtifactVersion, requested_by: Optional[str] = None
+) -> ArtifactVersionSummary:
+    """
+    Gets a version's summary, queueing a build if there isn't one yet. Summaries
+    aren't rebuilt on their own, though admins can rebuild them. requested_by records
+    an author's consent to describe a private artifact, which has a summary built
+    without a description rebuilt with one.
+    """
+    if not settings.TROVI_SUMMARY_ENABLED:
+        return ArtifactVersionSummary.objects.filter(
+            version=version
+        ).first() or ArtifactVersionSummary(
+            version=version,
+            status=ArtifactVersionSummary.Status.UNAVAILABLE,
+            error="Summaries are turned off",
+        )
+    Status = ArtifactVersionSummary.Status
+    summary, queued = ArtifactVersionSummary.objects.get_or_create(
+        version=version, defaults={"description_requested_by": requested_by}
+    )
+    if requested_by and not queued:
+        summary.description_requested_by = requested_by
+        summary.save(update_fields=["description_requested_by"])
+        if not summary.description and summary.files:
+            # Filtered in the update, so concurrent requests queue one build
+            queued = ArtifactVersionSummary.objects.filter(
+                pk=summary.pk, status=Status.READY
+            ).update(status=Status.PENDING, updated_at=timezone.now())
+            if queued:
+                summary.refresh_from_db()
+    if queued:
+        transaction.on_commit(lambda: summarize_version.delay(version.pk), robust=True)
+    return summary
