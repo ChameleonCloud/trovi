@@ -1,8 +1,12 @@
+from functools import partial
+
 from django.contrib import admin, messages
 from django.db import transaction
 from django.conf import settings
 from django import forms
+from django.utils import timezone
 
+from trovi.celery.tasks import summarize_version
 from util.urn import ContentsUnavailable, launch_contents_urn
 
 from ..models import (
@@ -10,6 +14,7 @@ from ..models import (
     ArtifactLink,
     ArtifactVersion,
     ArtifactVersionMigration,
+    ArtifactVersionSummary,
     ArtifactEvent,
     ArtifactTag,
     ArtifactAuthor,
@@ -148,6 +153,56 @@ class ArtifactVersionMigrationAdmin(admin.ModelAdmin):
     list_display = ("artifact_version", "status", "backend", "created_at", "message")
     search_fields = ("message", "source_urn", "destination_urn")
     list_filter = ("status", "backend", "created_at")
+
+
+@admin.register(ArtifactVersionSummary)
+class ArtifactVersionSummaryAdmin(admin.ModelAdmin):
+    list_display = ("artifact", "slug", "status", "error", "rejected_by", "updated_at")
+    list_select_related = ("version__artifact",)
+    search_fields = (
+        "version__artifact__uuid",
+        "version__artifact__title",
+        "version__slug",
+        "version__contents_urn",
+        "error",
+    )
+    list_filter = (
+        "status",
+        ("rejected_by", admin.EmptyFieldListFilter),
+        ("description_requested_by", admin.EmptyFieldListFilter),
+        "updated_at",
+    )
+    readonly_fields = (
+        "version",
+        "files",
+        "truncated",
+        "description_requested_by",
+        "updated_at",
+    )
+    actions = ["rebuild"]
+
+    def has_add_permission(self, request) -> bool:
+        return False
+
+    @admin.display(ordering="version__artifact__title")
+    def artifact(self, summary: ArtifactVersionSummary) -> str:
+        return f"{summary.version.artifact.title} ({summary.version.artifact_id})"
+
+    @admin.display(description="Version", ordering="version__slug")
+    def slug(self, summary: ArtifactVersionSummary) -> str:
+        return summary.version.slug
+
+    @admin.action(description="Rebuild selected summaries")
+    def rebuild(self, request, queryset):
+        version_ids = list(queryset.values_list("version_id", flat=True))
+        queryset.update(
+            status=ArtifactVersionSummary.Status.PENDING, updated_at=timezone.now()
+        )
+        for version_id in version_ids:
+            transaction.on_commit(
+                partial(summarize_version.delay, version_id), robust=True
+            )
+        self.message_user(request, f"Queued {len(version_ids)} summaries to rebuild")
 
 
 @admin.register(ArtifactEvent)

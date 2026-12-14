@@ -436,6 +436,24 @@ STORAGE_BACKEND_AUTH_RETRY_ATTEMPTS = 5
 RO_CRATE_FILENAME = "trovi.json"
 GITHUB_ACCESS_TOKEN = os.getenv("GITHUB_ACCESS_TOKEN")
 
+# Artifact contents summaries
+# Turning this off stops new downloads and LLM calls, but still serves summaries
+TROVI_SUMMARY_ENABLED = os.getenv("TROVI_SUMMARY_ENABLED", "true").lower() == "true"
+TROVI_SUMMARY_TIME_LIMIT_SECONDS = 600
+TROVI_SUMMARY_MAX_ARCHIVE_BYTES = int(
+    os.getenv("TROVI_SUMMARY_MAX_ARCHIVE_BYTES", 1024**3)
+)
+TROVI_SUMMARY_MAX_FILES = 2000
+# Archives are listed in full to pick which files to show, which takes memory
+TROVI_SUMMARY_MAX_MEMBERS = 100_000
+# Notebooks are parsed whole to pull out their cell sources
+TROVI_SUMMARY_MAX_NOTEBOOK_BYTES = 10 * 1024**2
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+OPENAI_API_BASE_URL = os.getenv(
+    "OPENAI_API_BASE_URL", "https://ai.tejas.tacc.utexas.edu/"
+)
+OPENAI_MODEL_NAME = os.getenv("OPENAI_MODEL_NAME", "gpt-oss-20b")
+
 # Celery Configuration
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/0")
 CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "redis://localhost:6379/0")
@@ -448,3 +466,6 @@ CELERY_BEAT_SCHEDULE = {
     # made outside the API, such as in the admin
     "refresh-metrics": {"task": "RefreshMetrics", "schedule": crontab(minute=0)},
 }
+# Summaries download archives and call the LLM, so they get their own worker
+# instead of delaying comment emails and crawls
+CELERY_TASK_ROUTES = {"SummarizeVersion": {"queue": "summaries"}}

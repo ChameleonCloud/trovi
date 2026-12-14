@@ -1,14 +1,25 @@
 import logging
 from functools import cache
 
+from django.conf import settings
 from django.db import transaction, models
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import extend_schema, extend_schema_view, OpenApiParameter
-from rest_framework import mixins, status, generics
+from drf_spectacular.utils import (
+    extend_schema,
+    extend_schema_view,
+    inline_serializer,
+    OpenApiParameter,
+)
+from rest_framework import mixins, serializers, status, generics
 from rest_framework.decorators import action
-from rest_framework.exceptions import MethodNotAllowed, NotFound, ValidationError
+from rest_framework.exceptions import (
+    MethodNotAllowed,
+    NotFound,
+    PermissionDenied,
+    ValidationError,
+)
 from rest_framework.parsers import JSONParser, FileUploadParser
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -45,6 +56,7 @@ from trovi.api.serializers import (
     ArtifactCommentReviewSerializer,
     ArtifactVerificationSerializer,
 )
+from trovi.celery.tasks import queue_summary
 from trovi.common.authenticators import TroviTokenAuthentication
 from trovi.common.permissions import (
     ArtifactVersionMetricsUpdatePermission,
@@ -62,8 +74,10 @@ from trovi.common.permissions import (
     ArtifactCommentDestroyPermission,
     ParentArtifactCommentsEnabledPermission,
     ParentArtifactNonAuthorPermission,
+    RootStorageDownloadPermission,
 )
 from trovi.common.schema import ArtifactRoleViewSetAutoSchema
+from trovi.common.tokens import JWT
 from trovi.common.views import TroviAPIViewSet
 from trovi.fields import URNField
 from trovi.metrics import VERIFICATIONS, refresh_metrics
@@ -73,6 +87,7 @@ from trovi.models import (
     ArtifactRole,
     ArtifactEvent,
     ArtifactComment,
+    ArtifactVersionSummary,
 )
 from trovi.storage.serializers import StorageRequestSerializer
 
@@ -487,6 +502,29 @@ class ArtifactVerificationViewSet(
         request=None,
         responses={status.HTTP_204_NO_CONTENT: None},
     ),
+    summary=extend_schema(
+        responses=inline_serializer(
+            "ArtifactVersionSummary",
+            {
+                "status": serializers.ChoiceField(
+                    ArtifactVersionSummary.Status.choices
+                ),
+                "error": serializers.CharField(),
+                "description": serializers.CharField(),
+                "descriptions_enabled": serializers.BooleanField(),
+                "rejected": serializers.BooleanField(),
+                # [path, size]
+                "files": serializers.ListField(child=serializers.ListField()),
+                "truncated": serializers.BooleanField(),
+            },
+        ),
+    ),
+    summary_rejection=extend_schema(
+        request=None, responses={status.HTTP_204_NO_CONTENT: None}
+    ),
+    summary_description=extend_schema(
+        request=None, responses={status.HTTP_202_ACCEPTED: None}
+    ),
 )
 @method_decorator(transaction.atomic, name="destroy")
 class ArtifactVersionViewSet(
@@ -570,6 +608,86 @@ class ArtifactVersionViewSet(
         return mixins.RetrieveModelMixin.retrieve(
             self, request, parent_lookup_artifact, slug__iexact
         )
+
+    @action(
+        methods=["get"],
+        detail=True,
+        url_name="summary",
+        permission_classes=[ArtifactReadScopePermission, RootStorageDownloadPermission],
+    )
+    def summary(
+        self, request: Request, parent_lookup_artifact: str, slug__iexact: str
+    ) -> Response:
+        """
+        Lists the version's files and describes what they do. The summary is built
+        in the background on first request, and is "pending" until then.
+        """
+        version = self.get_object()
+        summary = queue_summary(version)
+        token = JWT.from_request(request)
+        return Response(
+            {
+                "status": summary.status,
+                # Only authors can act on it, and it can name internal hosts
+                "error": (
+                    summary.error if version.artifact.can_be_edited_by(token) else ""
+                ),
+                "description": "" if summary.rejected_by else summary.description,
+                "descriptions_enabled": bool(settings.OPENAI_API_KEY),
+                "rejected": summary.rejected_by is not None,
+                "files": summary.files,
+                "truncated": summary.truncated,
+            }
+        )
+
+    @action(
+        methods=["put", "delete"],
+        detail=True,
+        url_name="summary-rejection",
+        url_path="summary/rejection",
+        permission_classes=[ArtifactWriteScopePermission, ParentArtifactEditPermission],
+    )
+    def summary_rejection(
+        self, request: Request, parent_lookup_artifact: str, slug__iexact: str
+    ) -> Response:
+        """
+        Lets the version's authors mark its description inaccurate, which hides it
+        from everyone, or undo that with DELETE
+        """
+        rejected_by = (
+            JWT.from_request(request).to_urn() if request.method == "PUT" else None
+        )
+        # Only this field, since a build can be saving the rest
+        if not ArtifactVersionSummary.objects.filter(version=self.get_object()).update(
+            rejected_by=rejected_by
+        ):
+            raise NotFound("This version doesn't have a summary yet")
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(
+        methods=["post"],
+        detail=True,
+        url_name="summary-description",
+        url_path="summary/description",
+        permission_classes=[ArtifactWriteScopePermission, ParentArtifactEditPermission],
+    )
+    def summary_description(
+        self, request: Request, parent_lookup_artifact: str, slug__iexact: str
+    ) -> Response:
+        """
+        Lets the version's authors have its description generated. Private artifacts
+        only get one this way, so their files aren't sent to the LLM provider unless
+        their authors agree, which is recorded.
+        """
+        version = self.get_object()
+        token = JWT.from_request(request)
+        # Trovi admins pass the permission checks, but only authors can agree
+        if not version.artifact.can_be_edited_by(token):
+            raise PermissionDenied("Only the artifact's authors can request this")
+        if not settings.OPENAI_API_KEY:
+            raise ValidationError("AI descriptions aren't set up on this server")
+        queue_summary(version, requested_by=token.to_urn())
+        return Response(status=status.HTTP_202_ACCEPTED)
 
 
 @extend_schema_view(
